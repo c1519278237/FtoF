@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "interview:local": "node local/server.mjs",
+    "test:local": "tsc -p local && node --test local/interview.test.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview"
   },

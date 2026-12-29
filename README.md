@@ -5,6 +5,10 @@ An AI-assisted interview practice platform with resume analysis, mock interviews
 Windows environment paths, the code map, verified startup commands, and known
 limitations are documented in [PROJECT_GUIDE.md](PROJECT_GUIDE.md).
 
+## 本机文字模拟面试
+
+[独立练习入口与启动说明](frontend/local/README.md)提供四种岗位选择、三轮问答、针对回答的追问和逐题反馈。需要一个仅在本机运行的兼容推理服务。该入口与原有 Java 服务和前端路由分开启动。
+
 ## Features
 
 - Resume upload and analysis
