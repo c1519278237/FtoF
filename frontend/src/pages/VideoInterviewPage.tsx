@@ -1,7 +1,8 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Clock, PhoneOff, AlertCircle, Camera, ArrowLeft, SendHorizonal, Video, VideoOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { createSummaryQueue } from '../utils/summaryQueue';
 import AudioRecorder from '../components/AudioRecorder';
 import FacialExpressionTracker from '../components/FacialExpressionTracker';
 import DigitalInterviewerVRM from '../components/DigitalInterviewerVRM';
@@ -83,9 +84,18 @@ export default function VideoInterviewPage() {
   const liveEvaluationRequestSeqRef = useRef(0);
   const pendingEvaluationRefreshRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const liveEvaluationAwaitingTurnRef = useRef(false);
-  const expressionMetricsRef = useRef<ExpressionMetricsSummary | null>(null);
-  const expressionUploadPromiseRef = useRef<Promise<void> | null>(null);
-  const lastExpressionUploadAtRef = useRef(0);
+  const snapshotRef = useRef<(() => ExpressionMetricsSummary | undefined) | null>(null);
+  const sessionRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const cameraRequest = useRef(0);
+  const [finishing, setFinishing] = useState<'end' | 'pause' | null>(null);
+  const [retry, setRetry] = useState<'summary' | 'session' | null>(null);
+  const finishLock = useRef(false);
+  const skipSummary = useRef(false);
+  const queue = useMemo(() => sessionId
+    ? createSummaryQueue<ExpressionMetricsSummary>(
+        summary => voiceInterviewApi.saveExpressionMetrics(sessionId, summary))
+    : null, [sessionId]);
 
   useEffect(() => {
     aiTextRef.current = aiText;
@@ -96,44 +106,9 @@ export default function VideoInterviewPage() {
     setIsAiSpeaking(value);
   }, []);
 
-  const uploadExpressionMetrics = useCallback((targetSessionId: number, summary: ExpressionMetricsSummary) => {
-    const upload = voiceInterviewApi.saveExpressionMetrics(targetSessionId, summary)
-      .then(() => undefined)
-      .catch(uploadError => {
-        console.warn('[VideoInterview] expression metrics upload failed:', uploadError);
-      });
-    expressionUploadPromiseRef.current = upload;
-    void upload.finally(() => {
-      if (expressionUploadPromiseRef.current === upload) {
-        expressionUploadPromiseRef.current = null;
-      }
-    });
-    return upload;
-  }, []);
-
   const handleExpressionSummaryChange = useCallback((summary: ExpressionMetricsSummary) => {
-    expressionMetricsRef.current = summary;
-    if (!sessionId) return;
-
-    const now = Date.now();
-    if (now - lastExpressionUploadAtRef.current < 7_000) return;
-    lastExpressionUploadAtRef.current = now;
-    const previousUpload = expressionUploadPromiseRef.current ?? Promise.resolve();
-    expressionUploadPromiseRef.current = previousUpload
-      .catch(() => undefined)
-      .then(() => uploadExpressionMetrics(sessionId, summary));
-  }, [sessionId, uploadExpressionMetrics]);
-
-  const flushExpressionMetrics = useCallback(async () => {
-    if (!sessionId || !expressionMetricsRef.current) return;
-    const previousUpload = expressionUploadPromiseRef.current ?? Promise.resolve();
-    const summary = expressionMetricsRef.current;
-    const upload = previousUpload
-      .catch(() => undefined)
-      .then(() => uploadExpressionMetrics(sessionId, summary));
-    expressionUploadPromiseRef.current = upload;
-    await upload;
-  }, [sessionId, uploadExpressionMetrics]);
+    if (!endedByUserRef.current) void queue?.observe(summary, Date.now());
+  }, [queue]);
 
   const clearPendingAiTextCommit = useCallback(() => {
     if (pendingAiTextCommitRef.current) {
@@ -313,6 +288,7 @@ export default function VideoInterviewPage() {
   }, [skills, effectiveSkillId]);
 
   const stopCamera = useCallback(() => {
+    cameraRequest.current += 1;
     if (cameraStreamRef.current) {
       cameraStreamRef.current.getTracks().forEach(track => track.stop());
       cameraStreamRef.current = null;
@@ -324,6 +300,8 @@ export default function VideoInterviewPage() {
   }, []);
 
   const startCamera = useCallback(async () => {
+    if (endedByUserRef.current) return;
+    const ticket = ++cameraRequest.current;
     setCameraError(null);
     setCameraState('requesting');
     try {
@@ -331,31 +309,38 @@ export default function VideoInterviewPage() {
         video: { facingMode: 'user' },
         audio: false,
       });
+      if (ticket !== cameraRequest.current || endedByUserRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
       cameraStreamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
       }
       setCameraState('active');
     } catch (cameraOpenError) {
+      if (ticket !== cameraRequest.current) return;
       setCameraState('error');
       setCameraError(cameraOpenError instanceof Error ? cameraOpenError.message : '摄像头打开失败');
     }
   }, []);
 
+  const autoCamera = useRef(false);
   useEffect(() => {
-    if ((presetVideoConfig || resumeSessionId) && cameraState === 'idle') {
+    if (sessionId && !autoCamera.current && !endedByUserRef.current) {
+      autoCamera.current = true;
       startCamera().catch(() => {});
     }
-  }, [cameraState, presetVideoConfig, resumeSessionId, startCamera]);
+  }, [sessionId, startCamera]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (timerRef.current) {
         clearInterval(timerRef.current);
       }
-      if (wsRef.current) {
-        wsRef.current.disconnect();
-      }
+      const connection = wsRef.current;
       chunkPlaybackSourceRef.current?.stop();
       audioElementSourceRef.current?.disconnect();
       audioElementSourceRef.current = null;
@@ -368,12 +353,14 @@ export default function VideoInterviewPage() {
       clearPendingAiTextCommit();
       clearPendingEvaluationRefresh();
       stopCamera();
-      const currentSessionId = sessionId;
+      const currentSessionId = sessionRef.current;
       if (currentSessionId && !endedByUserRef.current) {
-        voiceInterviewApi.pauseSession(currentSessionId).catch(() => {});
+        void voiceInterviewApi.pauseSession(currentSessionId).catch(() => {}).finally(() => connection?.disconnect());
+      } else {
+        connection?.disconnect();
       }
     };
-  }, [clearPendingAiTextCommit, clearPendingEvaluationRefresh, sessionId, stopCamera]);
+  }, [clearPendingAiTextCommit, clearPendingEvaluationRefresh, stopCamera]);
 
   useEffect(() => {
     if (!sessionId) {
@@ -444,6 +431,7 @@ export default function VideoInterviewPage() {
   };
 
   const handleSubmitAnswer = useCallback(() => {
+    if (endedByUserRef.current) return;
     if (!wsRef.current || !wsRef.current.isConnected()) {
       return;
     }
@@ -465,6 +453,7 @@ export default function VideoInterviewPage() {
     },
     onMessage: () => {},
     onSubtitle: (text: string, isFinal: boolean) => {
+      if (endedByUserRef.current) return;
       if (isFinal && text.trim()) {
         appendMessage('user', text.trim(), 'user');
         setUserText('');
@@ -473,6 +462,7 @@ export default function VideoInterviewPage() {
       }
     },
     onAudioResponse: (audioData: string, text: string) => {
+      if (endedByUserRef.current) return;
       const hasAudio = !!(audioData && audioData.length > 0);
       const normalized = (text || '').trim();
       if (hasAudio) {
@@ -502,7 +492,7 @@ export default function VideoInterviewPage() {
       clearPendingEvaluationRefresh();
       liveEvaluationAwaitingTurnRef.current = false;
       setLiveEvaluationRefreshing(false);
-      if (event.code !== 1000) {
+      if (event.code !== 1000 && !endedByUserRef.current) {
         setError('连接已断开，请刷新页面后重试');
       }
     },
@@ -515,7 +505,7 @@ export default function VideoInterviewPage() {
       setConnectionStatus('disconnected');
     },
     onAudioChunk: (data: string, index: number, isLast: boolean) => {
-      handleAudioChunk(data, index, isLast);
+      if (!endedByUserRef.current) handleAudioChunk(data, index, isLast);
     },
     onRealtimeEvaluation: (snapshot: LiveEvaluationSnapshot) => {
       liveEvaluationRequestSeqRef.current += 1;
@@ -536,6 +526,7 @@ export default function VideoInterviewPage() {
 
   const connectWithHandlers = useCallback((nextSessionId: number, wsUrl: string) => {
     setTimeout(() => {
+      if (!mountedRef.current || endedByUserRef.current) return;
       try {
         wsRef.current = connectWebSocket(nextSessionId, wsUrl, createWebSocketHandlers());
       } catch (connectError) {
@@ -597,6 +588,11 @@ export default function VideoInterviewPage() {
       setLiveEvaluationLoading(true);
       setLiveEvaluationRefreshing(false);
       liveEvaluationAwaitingTurnRef.current = false;
+      if (!mountedRef.current || endedByUserRef.current) {
+        await voiceInterviewApi.pauseSession(session.sessionId);
+        return;
+      }
+      sessionRef.current = session.sessionId;
       setSessionId(session.sessionId);
       setCurrentPhase(session.currentPhase);
 
@@ -625,6 +621,11 @@ export default function VideoInterviewPage() {
       setLiveEvaluation(null);
       setLiveEvaluationLoading(true);
       setLiveEvaluationRefreshing(false);
+      if (!mountedRef.current || endedByUserRef.current) {
+        await voiceInterviewApi.pauseSession(session.sessionId);
+        return;
+      }
+      sessionRef.current = session.sessionId;
       setSessionId(session.sessionId);
       setCurrentPhase(session.currentPhase);
       setTemplateName(session.roleType || '');
@@ -675,42 +676,48 @@ export default function VideoInterviewPage() {
     }
   };
 
-  const handleEndInterview = async () => {
-    endedByUserRef.current = true;
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-    }
-    if (wsRef.current) {
-      wsRef.current.disconnect();
-    }
-    clearPendingEvaluationRefresh();
-    await flushExpressionMetrics();
-    stopCamera();
-    if (sessionId) {
-      try {
-        await voiceInterviewApi.endSession(sessionId);
-      } catch (endError) {
-        console.error('Failed to end session:', endError);
+  const finish = async (action: 'end' | 'pause', skip = false) => {
+    if (finishLock.current) return;
+    finishLock.current = true;
+    setRetry(null);
+    setError(null);
+    setFinishing(action);
+    if (skip) skipSummary.current = true;
+    let stage: 'summary' | 'session' = 'summary';
+    try {
+      const snapshot = snapshotRef.current?.();
+      if (!endedByUserRef.current) {
+        endedByUserRef.current = true;
+        if (timerRef.current) clearInterval(timerRef.current);
+        if (drainCheckRef.current) clearInterval(drainCheckRef.current);
+        clearPendingEvaluationRefresh();
+        clearPendingAiTextCommit();
+        stopCamera();
+        chunkQueueRef.current = [];
+        chunkPlaybackSourceRef.current?.stop();
+        audioPlayerRef.current?.pause();
       }
+      if (queue && !skipSummary.current && !await queue.finish(snapshot)) {
+        setRetry('summary');
+        return;
+      }
+      stage = 'session';
+      if (sessionId) {
+        if (action === 'end') await voiceInterviewApi.endSession(sessionId);
+        else await voiceInterviewApi.pauseSession(sessionId);
+      }
+      // The server auto-completes in-progress sessions when the socket closes.
+      // Keep it open until the pause/end transaction has been acknowledged.
+      wsRef.current?.disconnect();
+      if (mountedRef.current) navigate(action === 'end' ? '/interviews' : '/interview-hub');
+    } catch {
+      setRetry(stage);
+    } finally {
+      finishLock.current = false;
     }
-    navigate('/interviews');
   };
 
-  const handleLeavePage = async () => {
-    endedByUserRef.current = true;
-    if (wsRef.current) {
-      wsRef.current.disconnect();
-    }
-    clearPendingEvaluationRefresh();
-    await flushExpressionMetrics();
-    stopCamera();
-    if (sessionId) {
-      await voiceInterviewApi.pauseSession(sessionId).catch(() => {});
-    }
-    navigate('/interview-hub');
-  };
-
-  const canSubmit = isRecording && !!userText.trim() && !isAiSpeaking && !isSubmitting && connectionStatus === 'connected';
+  const canSubmit = !finishing && isRecording && !!userText.trim() && !isAiSpeaking && !isSubmitting && connectionStatus === 'connected';
 
   if (!presetVideoConfig && !resumeSessionId) {
     return (
@@ -739,6 +746,24 @@ export default function VideoInterviewPage() {
           icon={<Video className="w-6 h-6 text-white" />}
         />
 
+        {finishing && (
+          <div role={retry ? 'alert' : 'status'} className="mb-5 rounded-xl border border-slate-200 bg-white p-4 text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-white">
+            {retry ? (
+              <>
+                <p className="font-medium">{retry === 'summary'
+                  ? '最后一次视觉摘要未保存。可以重试，或仅保留先前已保存的记录。'
+                  : '服务器尚未确认会话状态，请检查网络后重试。'}</p>
+                <div className="mt-3 flex flex-wrap gap-3">
+                  <button className="rounded-lg bg-primary-600 px-4 py-2 text-white" onClick={() => finish(finishing)}>重试保存</button>
+                  {retry === 'summary' && <button className="rounded-lg border px-4 py-2" onClick={() => finish(finishing, true)}>
+                    跳过本次摘要并{finishing === 'end' ? '结束' : '暂停'}
+                  </button>}
+                </div>
+              </>
+            ) : (finishing === 'end' ? '正在保存并结束面试…' : '正在保存并暂停面试…')}
+          </div>
+        )}
+
         {error && (
           <div className="mb-6 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-600 dark:text-red-300 px-4 py-3 rounded-xl flex items-center gap-2">
             <AlertCircle className="w-4 h-4" />
@@ -752,7 +777,8 @@ export default function VideoInterviewPage() {
               <div className="px-6 py-5 border-b border-slate-100 dark:border-slate-700 flex items-center justify-between gap-4 flex-wrap">
                 <div className="flex items-center gap-3">
                   <button
-                    onClick={handleLeavePage}
+                    onClick={() => finish('pause')}
+                    disabled={!!finishing}
                     className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors flex items-center justify-center"
                     title="返回模拟面试"
                   >
@@ -783,6 +809,7 @@ export default function VideoInterviewPage() {
                     <video ref={videoRef} autoPlay muted playsInline className="h-full w-full object-cover" />
                     <FacialExpressionTracker
                       videoRef={videoRef}
+                      snapshotRef={snapshotRef}
                       active={cameraState === 'active'}
                       onSummaryChange={handleExpressionSummaryChange}
                     />
@@ -872,7 +899,7 @@ export default function VideoInterviewPage() {
                 ) : (
                   <button
                     onClick={() => startCamera()}
-                    disabled={cameraState === 'requesting'}
+                    disabled={!!finishing || cameraState === 'requesting'}
                     className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors disabled:opacity-50"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -882,11 +909,11 @@ export default function VideoInterviewPage() {
                   </button>
                 )}
 
-                <AudioRecorder
+                {!finishing && <AudioRecorder
                   isRecording={isRecording}
                   onRecordingChange={setIsRecording}
                   onAudioData={handleAudioData}
-                />
+                />}
 
                 <button
                   onClick={handleSubmitAnswer}
@@ -904,8 +931,8 @@ export default function VideoInterviewPage() {
                 </button>
 
                 <button
-                  onClick={handleEndInterview}
-                  disabled={connectionStatus !== 'connected'}
+                  onClick={() => finish('end')}
+                  disabled={!!finishing || !sessionId}
                   className="px-4 py-2 rounded-xl bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors disabled:opacity-50"
                 >
                   <span className="inline-flex items-center gap-1">

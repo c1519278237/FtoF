@@ -63,6 +63,9 @@ class VoiceInterviewServiceTest {
     private VoiceInterviewProperties properties;
 
     @Mock
+    private VoiceInterviewEvaluationDispatcher evaluationDispatcher;
+
+    @Mock
     private RBucket<VoiceInterviewSessionEntity> bucket;
 
     @InjectMocks
@@ -129,7 +132,7 @@ class VoiceInterviewServiceTest {
             assertNotNull(response.getWebSocketUrl());
 
             verify(sessionRepository, times(1)).save(any(VoiceInterviewSessionEntity.class));
-            verify(bucket, times(1)).set(any(), eq(1L), any());
+            verify(bucket).set(any(), eq(Duration.ofHours(1)));
         }
 
         @Test
@@ -234,6 +237,7 @@ class VoiceInterviewServiceTest {
 
             verify(sessionRepository, times(1)).save(session);
             verify(bucket, times(1)).delete();
+            verify(evaluationDispatcher).requestEvaluation(sessionId);
         }
 
         @Test
@@ -298,7 +302,9 @@ class VoiceInterviewServiceTest {
             assertNotNull(response.getStartTime());
             assertEquals(30, response.getPlannedDuration());
 
-            // Verify conversation history was loaded
+            // The page loads the history separately from the resume request.
+            verify(messageRepository).countBySessionId(sessionId);
+            assertEquals(history, voiceInterviewService.getConversationHistory(sessionId.toString()));
             verify(messageRepository, times(1)).findBySessionIdOrderBySequenceNumAsc(sessionId);
             verify(sessionRepository, times(1)).save(argThat(session ->
                     session.getStatus() == VoiceInterviewSessionStatus.IN_PROGRESS &&
@@ -372,7 +378,7 @@ class VoiceInterviewServiceTest {
             // Then
             assertEquals(VoiceInterviewSessionEntity.InterviewPhase.TECH, session.getCurrentPhase());
             verify(sessionRepository, times(1)).save(session);
-            verify(bucket, times(1)).set(any(), eq(1L), any());
+            verify(bucket).set(any(), eq(Duration.ofHours(1)));
         }
 
         @Test
@@ -481,11 +487,7 @@ class VoiceInterviewServiceTest {
                     .build();
 
             when(sessionRepository.findById(sessionId)).thenReturn(Optional.of(session));
-            when(messageRepository.findBySessionIdOrderBySequenceNumAsc(sessionId))
-                    .thenReturn(Arrays.asList(
-                            VoiceInterviewMessageEntity.builder().sequenceNum(1).build(),
-                            VoiceInterviewMessageEntity.builder().sequenceNum(2).build()
-                    ));
+            when(messageRepository.countBySessionId(sessionId)).thenReturn(2L);
 
             // When
             voiceInterviewService.saveMessage(sessionId.toString(), userText, aiText);

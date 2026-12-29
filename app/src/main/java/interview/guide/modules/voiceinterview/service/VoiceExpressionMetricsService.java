@@ -83,10 +83,16 @@ public class VoiceExpressionMetricsService {
     }
 
     public boolean isUsable(ExpressionMetricsSummaryDTO summary) {
-        return summary != null
+        return properties.getExpressionAnalysis().isEnabled()
+            && summary != null
             && summary.trackedSampleCount() >= 20
+            && summary.sampleCount() >= summary.trackedSampleCount()
+            && (double) summary.trackedSampleCount() / summary.sampleCount() >= 0.35
             && summary.trackingRatio() >= 0.35
-            && summary.durationSeconds() >= 5.0;
+            && summary.trackingRatio() <= 1.0
+            && Double.isFinite(summary.durationSeconds())
+            && summary.durationSeconds() >= 5.0
+            && Double.isFinite(summary.naturalnessScore());
     }
 
     public Integer expressionScore(String json) {
@@ -97,7 +103,7 @@ public class VoiceExpressionMetricsService {
     public int weightedOverallScore(int contentScore, String json) {
         ExpressionMetricsSummaryDTO summary = read(json);
         VoiceInterviewProperties.ExpressionAnalysisConfig config = properties.getExpressionAnalysis();
-        if (!config.isEnabled() || !isUsable(summary)) {
+        if (!isUsable(summary)) {
             return clampScore(contentScore);
         }
 

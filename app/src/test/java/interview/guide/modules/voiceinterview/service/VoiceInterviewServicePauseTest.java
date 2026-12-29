@@ -8,6 +8,7 @@ import interview.guide.modules.voiceinterview.model.VoiceInterviewSessionStatus;
 import interview.guide.modules.voiceinterview.repository.VoiceInterviewMessageRepository;
 import interview.guide.modules.voiceinterview.repository.VoiceInterviewSessionRepository;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -50,6 +51,25 @@ class VoiceInterviewServicePauseTest {
             redissonClient,
             null  // properties
         );
+    }
+
+    @Test
+    @DisplayName("暂停或结束响应丢失后重试，不重复写入状态或发起评估")
+    void shouldIgnoreAcknowledgedTransitions() {
+        VoiceInterviewEvaluationDispatcher dispatcher = mock(VoiceInterviewEvaluationDispatcher.class);
+        VoiceInterviewService sessions = new VoiceInterviewService(
+            sessionRepository, messageRepository, null, redissonClient, null, dispatcher, null);
+        when(sessionRepository.findById(1L)).thenReturn(Optional.of(VoiceInterviewSessionEntity.builder()
+            .id(1L).status(VoiceInterviewSessionStatus.PAUSED).build()));
+        when(sessionRepository.findById(2L)).thenReturn(Optional.of(VoiceInterviewSessionEntity.builder()
+            .id(2L).status(VoiceInterviewSessionStatus.COMPLETED).build()));
+
+        sessions.pauseSession("1", "retry");
+        sessions.endSession("2");
+        sessions.endSessionIfInProgress("1");
+        sessions.endSessionIfInProgress("2");
+        verify(sessionRepository, never()).save(any());
+        verifyNoInteractions(dispatcher);
     }
 
     @Test

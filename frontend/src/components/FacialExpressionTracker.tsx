@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type RefObject } from 'react';
 import { AlertCircle, ScanFace } from 'lucide-react';
 import {
   FaceLandmarker,
@@ -9,6 +9,7 @@ import type { ExpressionMetricsSummary } from '../api/voiceInterview';
 
 interface FacialExpressionTrackerProps {
   videoRef: RefObject<HTMLVideoElement | null>;
+  snapshotRef?: RefObject<(() => ExpressionMetricsSummary | undefined) | null>;
   active: boolean;
   onSummaryChange?: (summary: ExpressionMetricsSummary) => void;
 }
@@ -264,12 +265,17 @@ export default function FacialExpressionTracker({
   videoRef,
   active,
   onSummaryChange,
+  snapshotRef,
 }: FacialExpressionTrackerProps) {
   const [status, setStatus] = useState<TrackerStatus>('idle');
   const [error, setError] = useState<string | null>(null);
   const [frameLabels, setFrameLabels] = useState<string[]>([]);
   const [rawBlendshapes, setRawBlendshapes] = useState<Array<{ name: string; score: number }>>([]);
   const accumulatorRef = useRef<MetricAccumulator>(createAccumulator());
+  useImperativeHandle(snapshotRef, () => () => {
+    const data = accumulatorRef.current;
+    return data.sampleCount ? buildSummary(data) : undefined;
+  }, []);
   const callbackRef = useRef(onSummaryChange);
 
   useEffect(() => {

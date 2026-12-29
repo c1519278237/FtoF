@@ -250,7 +250,8 @@ export const voiceInterviewApi = {
     void updatedAt;
     return request.post<ExpressionMetricsSummary>(
       `/api/voice-interview/sessions/${sessionId}/expression-metrics`,
-      payload
+      payload,
+      { timeout: 8000 }
     );
   },
 

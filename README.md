@@ -10,7 +10,7 @@ limitations are documented in [PROJECT_GUIDE.md](PROJECT_GUIDE.md).
 - Resume upload and analysis
 - Text mock interview
 - Voice mock interview with real-time WebSocket interaction
-- Video interview page with camera preview and integrated voice interview flow
+- Video interview page with camera preview, integrated voice flow and [retryable final summaries](frontend/video-finalization.md)
 - Interview history and evaluation reports
 - Interview schedule management
 - Knowledge base management and RAG-style Q&A

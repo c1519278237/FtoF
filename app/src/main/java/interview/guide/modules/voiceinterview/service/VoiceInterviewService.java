@@ -162,13 +162,19 @@ public class VoiceInterviewService {
     @Transactional
     public void endSession(String sessionId) {
         Long sessionIdLong = parseSessionId(sessionId);
-        VoiceInterviewSessionEntity session = getSession(sessionIdLong);
+        if (sessionIdLong == null) {
+            return;
+        }
+        VoiceInterviewSessionEntity session = sessionRepository.findById(sessionIdLong).orElse(null);
 
         if (session == null) {
             log.warn("Session not found: {}", sessionId);
             return;
         }
 
+        if (session.getStatus() == VoiceInterviewSessionStatus.COMPLETED) {
+            return;
+        }
         endSession(session);
         triggerEvaluation(sessionIdLong);
     }
@@ -428,6 +434,9 @@ public class VoiceInterviewService {
         VoiceInterviewSessionEntity session = sessionRepository.findById(sessionIdLong)
             .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "会话不存在: " + sessionId));
 
+        if (session.getStatus() == VoiceInterviewSessionStatus.PAUSED) {
+            return;
+        }
         if (session.getStatus() != VoiceInterviewSessionStatus.IN_PROGRESS) {
             throw new BusinessException(ErrorCode.BAD_REQUEST,
                 "会话状态为 " + session.getStatus() + "，无法暂停"
